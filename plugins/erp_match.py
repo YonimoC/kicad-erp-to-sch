@@ -29,7 +29,7 @@ from erp_config import Config
 from erp_data import Material
 
 #: 物料解析缓存格式版本（ParsedMaterial 字段变动时 +1）
-PARSE_CACHE_VERSION = 1
+PARSE_CACHE_VERSION = 3
 
 # --------------------------------------------------------------------------
 # 正则
@@ -77,6 +77,11 @@ _SIZE_TOKEN_RE = re.compile(r"(?<!\d)(\d{4})(?!\d)")
 _DIMENSION_RE = re.compile(
     r"(?<!\d)(\d+(?:\.\d+)?)\s*[*xX×]\s*(\d+(?:\.\d+)?)"
     r"(?:\s*[*xX×]\s*(\d+(?:\.\d+)?))?\s*(?:mm|MM|毫米)"
+)
+
+#: 电解电容外形尺寸：6.3x5.4 / 8×10.5mm / D10*10.2mm / φ8x12mm
+_ELEC_SIZE_RE = re.compile(
+    r"(?<!\d)(\d+(?:\.\d+)?)\s*[*xX×]\s*(\d+(?:\.\d+)?)"
 )
 
 #: LED 颜色（中文 / 英文写法 → 规范色名）；含裸色字，兼容“红绿双色”这种写法
@@ -146,6 +151,79 @@ def is_tht_footprint(footprint: str) -> bool:
 def extract_size(text: str) -> str:
     m = SIZE_RE.search(text or "")
     return m.group(1) if m else ""
+
+
+def extract_electrolytic_size(text: str) -> str:
+    """提取贴片电解电容直径×高度，返回规范化文本（如 6.3x5.4）。"""
+    m = _ELEC_SIZE_RE.search(text or "")
+    if not m:
+        return ""
+    try:
+        diameter, height = float(m.group(1)), float(m.group(2))
+    except ValueError:
+        return ""
+    if diameter <= 0 or height <= 0:
+        return ""
+    return f"{diameter:g}x{height:g}"
+
+
+def extract_electrolytic_diameter(text: str) -> float:
+    """从插件电解 Footprint 读取直径，如 CP_Radial_D10.0mm_P5.00mm → 10.0。"""
+    m = re.search(r"(?:^|[_:])(?:D|Φ|φ)\s*(\d+(?:\.\d+)?)\s*mm",
+                  text or "", re.I)
+    if not m:
+        return 0.0
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return 0.0
+
+
+def extract_electrolytic_pitch(text: str) -> float:
+    """从插件电解 Footprint 读取脚距，如 ..._P5.00mm → 5.0。"""
+    m = re.search(r"(?:^|[_:])P\s*(\d+(?:\.\d+)?)\s*mm", text or "", re.I)
+    if not m:
+        return 0.0
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return 0.0
+
+
+def _is_electrolytic_text(text: str) -> bool:
+    """名称/封装/描述是否明确表示电解电容。"""
+    raw = text or ""
+    low = raw.lower()
+    if any(k in low for k in ("cp_elec", "cp_radial", "electrolytic",
+                              "aluminum", "aluminium")):
+        return True
+    if "电解" in raw:
+        return True
+    return bool(re.search(r"\belec\b", low))
+
+
+def _electrolytic_size_matches(a: str, b: str) -> bool:
+    """比较封装标称尺寸；允许高度标称 0.5~0.7mm 的常见差异。"""
+    ma = re.fullmatch(r"(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)", a or "")
+    mb = re.fullmatch(r"(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)", b or "")
+    if not ma or not mb:
+        return False
+    da, ha = float(ma.group(1)), float(ma.group(2))
+    db, hb = float(mb.group(1)), float(mb.group(2))
+    diameter_ok = abs(da - db) <= max(0.2, 0.02 * max(da, db))
+    height_ok = abs(ha - hb) <= max(0.6, 0.06 * max(ha, hb))
+    return diameter_ok and height_ok
+
+
+def _tht_electrolytic_size_matches(comp_size: str, material_size: str) -> bool:
+    """插件电解 Footprint 通常只有直径，ERP 规格为 直径×高度。"""
+    m_comp = re.fullmatch(r"D(\d+(?:\.\d+)?)", comp_size or "")
+    m_mat = re.fullmatch(r"(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)", material_size or "")
+    if not m_comp or not m_mat:
+        return False
+    comp_d = float(m_comp.group(1))
+    mat_d = float(m_mat.group(1))
+    return abs(comp_d - mat_d) <= max(0.2, 0.02 * max(comp_d, mat_d))
 
 
 def extract_led_size(text: str) -> str:
@@ -595,6 +673,7 @@ class ParsedMaterial:
     dielectric: str = ""
     power: str = ""
     brand: str = ""
+    electrolytic: bool = False
 
 
 def _material_mount(text: str) -> str:
@@ -639,8 +718,8 @@ def _classify_material(material: Material, mount: str = "") -> str:
     if "电阻" in text and "排阻" not in text and "合金" not in text:
         return "R"
     if "电容" in text:
-        # 贴片电解/钽电容仍不自动匹配；插件电解电容是常见物料，允许匹配
-        if mount == "SMT" and ("电解" in text or "钽" in text):
+        # 贴片钽电容仍不自动匹配；贴片/插件铝电解电容允许匹配
+        if mount == "SMT" and "钽" in text:
             return ""
         return "C"
     return ""
@@ -682,6 +761,7 @@ def parse_material(material: Material, config: Config) -> ParsedMaterial:
     parsed.size = extract_size(text) or extract_crystal_size(text)
     parsed.package = extract_package(material.spec) or extract_package(material.name)
     parsed.tolerance = parse_tolerance(material.spec)
+    parsed.electrolytic = parsed.kind == "C" and _is_electrolytic_text(text)
 
     if parsed.kind == "L":
         # 功率电感常见封装 0630 / 0850 / 5.0*5.0*4.0mm
@@ -713,6 +793,8 @@ def parse_material(material: Material, config: Config) -> ParsedMaterial:
         parsed.value = value
         parsed.voltage = parse_voltage(material.spec)
         parsed.dielectric = parse_dielectric(material.spec)
+        if parsed.electrolytic:
+            parsed.size = extract_electrolytic_size(text) or parsed.size
     elif parsed.kind in ("D", "IC", "Q", "MOS"):
         parsed.model = extract_model_from_spec(material.spec) or extract_model_from_spec(material.name)
         if not parsed.package:
@@ -726,7 +808,8 @@ def parse_material(material: Material, config: Config) -> ParsedMaterial:
 def _parsed_to_row(index: int, parsed: ParsedMaterial) -> list:
     return [index, parsed.kind, parsed.mount, parsed.size, parsed.model,
             parsed.package, parsed.value, parsed.tolerance, parsed.voltage,
-            parsed.current, parsed.dielectric, parsed.power, parsed.brand]
+            parsed.current, parsed.dielectric, parsed.power, parsed.brand,
+            int(parsed.electrolytic)]
 
 
 def _row_to_parsed(material: Material, row: Sequence) -> Optional[ParsedMaterial]:
@@ -746,6 +829,7 @@ def _row_to_parsed(material: Material, row: Sequence) -> Optional[ParsedMaterial
         dielectric=row[10] or "",
         power=row[11] or "",
         brand=row[12] or "",
+        electrolytic=bool(row[13]) if len(row) > 13 else False,
     )
 
 
@@ -810,14 +894,26 @@ class Component:
     model: str = ""
     value_num: Optional[float] = None
     tolerance: Optional[float] = None
+    #: 电容显式耐压（V）与介质；未写时为 None / ""
+    voltage: Optional[float] = None
+    dielectric: str = ""
+    #: 是否为铝电解电容
+    electrolytic: bool = False
+    electrolytic_diameter: Optional[float] = None
+    electrolytic_height: Optional[float] = None
+    electrolytic_pitch: Optional[float] = None
     description: str = ""
     partnumber: str = ""
     #: "SMT" 贴片 / "THT" 插件
     mount: str = "SMT"
     #: 额定电流（电感等，单位 A）
     current: Optional[float] = None
-    #: Value 为 NC/DNP 等不上件标记
+    #: KiCad 元件实例是否勾选 DNP（独立的 dnp 字段）
+    dnp: bool = False
+    #: 不上件（KiCad 的 DNP 标记，或 Value 为 NC/DNP 等标记）
     do_not_place: bool = False
+    #: 测试点不作为采购器件参与 ERP 匹配
+    test_point: bool = False
     #: 属性是否已隐藏（False/缺失 表示会显示在原理图上）
     fields_hidden: Dict[str, bool] = field(default_factory=dict)
 
@@ -845,10 +941,24 @@ def _looks_like_led(lib_id: str, value: str) -> bool:
 #: “不上件”的 Value 写法
 NOPOP_VALUES = {"NC", "N/C", "DNP", "DNF", "DNI"}
 
-#: 库名里出现这些字样 → 明确不是电阻/电容/芯片等（不参与自动匹配）
+
+def is_test_point(comp: Component) -> bool:
+    """判断是否为测试点（兼容不同位号、符号库、封装和描述写法）。"""
+    ref = (comp.reference or "").strip().upper()
+    if re.match(r"^TP(?:\d|[_ -]|$)", ref):
+        return True
+
+    text = " ".join((comp.lib_id, comp.footprint, comp.value, comp.description))
+    text = re.sub(r"[\s_:./-]+", "", text).casefold()
+    return "testpoint" in text or "测试点" in text
+
+
+#: 库名里出现这些字样 → 明确不是电阻/电容/芯片等（不参与自动匹配）。
+#: 不收录 usb / battery / switch 这类过宽片段：它们也会出现在 IC 库名中
+#: （如 Interface_USB、Battery_Management、Regulator_Switching）。
 OTHER_LIB_HINTS = (
-    "connector", "usb", "jack", "header", "socket", "terminal", "pinheader",
-    "switch", "sw_", "relay", "buzzer", "fuse", "battery", "mounting",
+    "connector", "jack", "header", "socket", "terminal", "pinheader",
+    "relay", "buzzer", "fuse", "mounting",
     "testpoint", "net_tie", "jumper", "screw",
 )
 
@@ -899,13 +1009,22 @@ def analyze_component(comp: Component, config: Config) -> Component:
     comp.package = extract_package(comp.footprint) or extract_package(comp.value)
     comp.tolerance = parse_tolerance(comp.value)
     comp.mount = "THT" if is_tht_footprint(comp.footprint) else "SMT"
+    comp.electrolytic = _is_electrolytic_text(
+        f"{lib} {comp.footprint} {comp.value} {comp.description}"
+    )
 
-    # Value = NC / DNP 的元件不上件，不参与匹配
-    if (comp.value or "").strip().upper() in NOPOP_VALUES:
-        comp.do_not_place = True
+    # KiCad 实例上的 DNP 与 Value 里的 NC/DNP 等标记都表示不上件。
+    # 前者是真实属性，后者保留用于兼容旧图纸/习惯写法。
+    comp.do_not_place = bool(comp.dnp or (comp.value or "").strip().upper() in NOPOP_VALUES)
+    comp.test_point = is_test_point(comp)
+    if comp.do_not_place or comp.test_point:
         return comp
 
     kind = _kind_from_lib(lib_low)
+    if not kind and comp.electrolytic:
+        # 自定义电解电容符号可能没有标准的 C 位号或 Capacitor 库名。
+        # 先归入电容，避免掉到“按 Value 通用匹配”而绕过封装检查。
+        kind = "C"
     if kind == "OTHER":
         return comp  # 连接器/开关等不自动匹配
 
@@ -917,7 +1036,7 @@ def analyze_component(comp: Component, config: Config) -> Component:
             if any(k in text for k in ("potentiometer", "thermistor", "network", "r_pack")):
                 return comp
             kind = "R"
-        elif prefix.startswith("C"):
+        elif prefix.startswith(("C", "EC")):
             kind = "C"
         elif prefix.startswith("L"):
             kind = "L"
@@ -951,6 +1070,29 @@ def analyze_component(comp: Component, config: Config) -> Component:
         comp.value_num = parse_resistance(comp.value)
     elif kind == "C":
         comp.value_num = parse_capacitance(comp.value)
+        comp.voltage = parse_voltage(comp.value)
+        comp.dielectric = parse_dielectric(comp.value)
+        if comp.electrolytic and comp.mount == "SMT":
+            # 贴片电解必须从 Footprint 读取外径×高度；不能拿 Value 里的文字
+            # 代替封装，否则没填封装的器件也会被错误匹配。
+            comp.size = extract_electrolytic_size(comp.footprint)
+        elif comp.electrolytic and comp.mount == "THT":
+            # 插件电解 Footprint 常见 CP_Radial_D10.0mm_P5.00mm，只标直径。
+            diameter = extract_electrolytic_diameter(comp.footprint)
+            comp.size = f"D{diameter:g}" if diameter else ""
+            if diameter:
+                comp.electrolytic_diameter = diameter
+                comp.electrolytic_pitch = extract_electrolytic_pitch(comp.footprint) or None
+                height = 0.0
+                value_size = extract_electrolytic_size(comp.value)
+                match = re.fullmatch(
+                    r"(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)", value_size or "",
+                )
+                if match:
+                    value_d, value_h = float(match.group(1)), float(match.group(2))
+                    if abs(value_d - diameter) <= max(0.2, 0.02 * max(value_d, diameter)):
+                        height = value_h
+                comp.electrolytic_height = height or None
     elif kind == "L":
         comp.value_num = parse_inductance(comp.value)
         comp.current = parse_current(comp.value)
@@ -1072,12 +1214,40 @@ def _material_matches(comp: Component, parsed: ParsedMaterial) -> bool:
         return False
     material = parsed.material
 
-    if comp.kind in ("R", "C"):
+    if comp.kind == "R":
         if comp.size and parsed.size and comp.size != parsed.size:
             return False
         if comp.value_num is None or parsed.value is None:
             return False
         return _num_equal(parsed.value, comp.value_num)
+
+    if comp.kind == "C":
+        if comp.electrolytic != parsed.electrolytic:
+            return False
+        if comp.electrolytic and comp.mount == "SMT":
+            # 贴片电解按直径×高度匹配；ERP 常写 8*10.5mm，而 KiCad 封装
+            # 标称 CP_Elec_8x10，允许常见的标称差异。
+            if not (comp.size and parsed.size
+                    and _electrolytic_size_matches(comp.size, parsed.size)):
+                return False
+        elif comp.electrolytic and comp.mount == "THT":
+            if not (comp.size and parsed.size
+                    and _tht_electrolytic_size_matches(comp.size, parsed.size)):
+                return False
+        elif comp.size and parsed.size and comp.size != parsed.size:
+            return False
+        if comp.value_num is None or parsed.value is None:
+            return False
+        if not _num_equal(parsed.value, comp.value_num):
+            return False
+        if comp.voltage is not None:
+            # 显式耐压是硬约束：更高耐压可用，未知或更低耐压不可用。
+            if parsed.voltage is None or parsed.voltage + 1e-9 < comp.voltage:
+                return False
+        if comp.dielectric and (parsed.dielectric or "").upper() != comp.dielectric.upper():
+            # 显式写了 X7R/NPO/C0G 等介质时，不能用另一种介质替代。
+            return False
+        return True
 
     if comp.kind in ("X", "XO"):
         if comp.size and parsed.size and comp.size != parsed.size:
@@ -1240,11 +1410,19 @@ def build_candidates(comp: Component, materials: Iterable[Material],
                 stock,
                 candidate.pn,
             )
-        if comp.kind in ("R", "C"):
+        if comp.kind == "R":
+            return (
+                candidate.brand_rank,
+                _tolerance_rank(candidate.parsed.tolerance, comp.tolerance, comp.kind, config),
+                stock,
+                candidate.pn,
+            )
+        if comp.kind == "C":
             return (
                 candidate.brand_rank,
                 _tolerance_rank(candidate.parsed.tolerance, comp.tolerance, comp.kind, config),
                 _dielectric_rank(candidate.parsed.dielectric, comp.kind, config),
+                0 if (not comp.electrolytic or candidate.parsed.size == comp.size) else 1,
                 stock,
                 candidate.pn,
             )
@@ -1300,7 +1478,7 @@ def build_generic_candidates(comp: Component, config: Config,
 
 
 def auto_select(candidates: Sequence[Candidate], config: Config,
-                kind: str = "") -> Optional[Candidate]:
+                kind: str = "", allow_nonpreferred: bool = False) -> Optional[Candidate]:
     """按策略选一个；返回 None 表示需要新建。"""
     if kind in ("R", "C"):
         for candidate in candidates:
@@ -1309,6 +1487,13 @@ def auto_select(candidates: Sequence[Candidate], config: Config,
         for candidate in candidates:
             if candidate.brand_rank < 1000 and candidate.material.stock > 0:
                 return candidate
+        if allow_nonpreferred:
+            # 贴片电解电容的常见品牌（K.T、昱电、Chang 等）不在优选列表，
+            # 有可用规格时直接选库存最多的现有料，不强行建议新建 FH。
+            in_stock = [c for c in candidates if c.material.stock > 0]
+            if in_stock:
+                return in_stock[0]
+            return candidates[0] if candidates else None
         return None
 
     for candidate in candidates:
@@ -1367,7 +1552,8 @@ def canonical_new_rule(comp: Component) -> Tuple[str, str]:
         if kind == "C" and (comp.value_num or 0) >= 1e-6:
             rule = "插件电解电容"
     else:
-        rule = SMT_KIND_RULES.get(kind, "")
+        rule = ("贴片电解电容" if kind == "C" and comp.electrolytic
+                else SMT_KIND_RULES.get(kind, ""))
     if not rule:
         return "", ""
     return rule, RULE_DISPLAY_NAMES.get(rule, rule)

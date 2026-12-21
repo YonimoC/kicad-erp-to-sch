@@ -151,6 +151,8 @@ def suggest_rule_name(comp) -> str:
     except Exception:
         tht = "tht" in footprint or "dip" in footprint
 
+    if kind == "C" and getattr(comp, "electrolytic", False):
+        return "插件电解电容" if tht else "贴片电解电容"
     if kind in _KIND_RULE and not tht:
         return _KIND_RULE[kind]
     if kind in _KIND_RULE and tht:
@@ -270,6 +272,20 @@ def _field_value(field: str, index: int, rule_name: str, comp, config,
             return display_name or rule_name
     if "尺寸" in key:
         # 电阻/电容/电感/晶振看封装尺寸（0603 等），其它类别看器件封装（SOT-23 等）
+        if kind == "C" and getattr(comp, "electrolytic", False) \
+                and getattr(comp, "mount", "") == "THT":
+            diameter = getattr(comp, "electrolytic_diameter", None)
+            height = getattr(comp, "electrolytic_height", None)
+            pitch = getattr(comp, "electrolytic_pitch", None)
+            if diameter and height and pitch:
+                return f"{diameter:g}*{height:g}mm,F={pitch:g}mm"
+            if diameter and height:
+                return f"{diameter:g}*{height:g}mm"
+            if diameter and pitch:
+                # Footprint 没有高度时不猜；用 X 留一个位置给用户填高度数字。
+                return f"{diameter:g}*Xmm,F={pitch:g}mm"
+            if diameter:
+                return f"{diameter:g}*Xmm"
         if kind in ("R", "C", "L", "X", "XO"):
             return size or package
         return package or size
@@ -324,10 +340,20 @@ def _field_value(field: str, index: int, rule_name: str, comp, config,
         tolerance = _format_tolerance(comp)
         if not tolerance and kind == "R":
             tolerance = str(config.get("new_resistor_tolerance") or "±5%")
+        if not tolerance and kind == "C" and getattr(comp, "electrolytic", False):
+            tolerance = str(config.get("new_electrolytic_tolerance") or "±20%")
         if not tolerance and kind == "C":
             tolerance = str(config.get("new_capacitor_tolerance") or "±10%")
         return tolerance
     if "功率" in key:
+        try:
+            from erp_match import parse_power
+
+            explicit = parse_power(getattr(comp, "value", "") or "")
+        except Exception:
+            explicit = ""
+        if explicit:
+            return explicit
         table = config.get("resistor_power_by_size") or {}
         return table.get(size, "")
     if "材质" in key:
@@ -336,6 +362,9 @@ def _field_value(field: str, index: int, rule_name: str, comp, config,
         return ""
     if "耐压" in key:
         if kind == "C":
+            voltage = getattr(comp, "voltage", None)
+            if voltage:
+                return f"{voltage:g}V"
             table = config.get("capacitor_voltage_by_size") or {}
             return table.get(size, "50V")
         return ""

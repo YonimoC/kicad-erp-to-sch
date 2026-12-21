@@ -49,6 +49,12 @@ def natural_key(text: str) -> str:
     return re.sub(r"(\d+)", lambda m: m.group(1).zfill(6), (text or "").lower())
 
 
+def match_kind_sort_key(kind: str) -> tuple:
+    """匹配类别下拉顺序：电阻、电容固定前两位，其余类别排后面。"""
+    priority = {"R": 0, "C": 1}
+    return (kind == "", priority.get(kind, 2), kind)
+
+
 @dataclass
 class MatchRow:
     comp: Component
@@ -1142,16 +1148,23 @@ class ErpToSchDialog(wx.Dialog):
         row = MatchRow(comp=comp, orig_value=comp.value)
         if comp.do_not_place:
             row.status = "不上件跳过"
-            row.note = "Value 为 NC/DNP，不上件"
+            row.note = "KiCad 标记为 DNP，不上件" if comp.dnp else "Value 为 NC/DNP，不上件"
             return row
-        if comp.partnumber or comp.description:
-            row.pn = comp.partnumber
-            row.description = comp.description
+
+        # KiCad 自带英文 Description（如 Resistor），不能仅凭它认定物料数据
+        # 已经完整。必须存在 PartNumber，才允许进入“已是最新”的核对流程。
+        partnumber = (comp.partnumber or "").strip()
+        description = (comp.description or "").strip()
+        row.description = description
+        if partnumber:
+            row.pn = partnumber
             row.status = "已是最新"
             row.note = "原理图里已有 PartNumber/描述"
             return row
+
         row.status = "未匹配"
-        row.note = "点「匹配」按 ERP 物料表自动匹配"
+        row.note = ("原理图只有 Description、缺少 PartNumber；点「匹配」按 ERP 物料表匹配"
+                    if description else "点「匹配」按 ERP 物料表自动匹配")
         return row
 
     def _ensure_materials(self) -> None:
@@ -1183,13 +1196,14 @@ class ErpToSchDialog(wx.Dialog):
         try:
             self.schematic_files = sch_sexpr.collect_schematics(root)
             self.rows = []
-            skipped = 0
+            skipped_power = 0
+            skipped_test_points = 0
             for path in self.schematic_files:
                 text = sch_sexpr.load_file(path)
                 for symbol in sch_sexpr.read_symbols(text):
                     ref = symbol.reference
                     if not ref or ref.startswith("#"):
-                        skipped += 1
+                        skipped_power += 1
                         continue
                     comp = Component(
                         file=path,
@@ -1200,12 +1214,16 @@ class ErpToSchDialog(wx.Dialog):
                         lib_id=symbol.lib_id,
                         description=symbol.description,
                         partnumber=symbol.partnumber,
+                        dnp=symbol.dnp,
                         fields_hidden={
                             "Description": symbol.is_hidden("Description"),
                             "PartNumber": symbol.is_hidden("PartNumber"),
                         },
                     )
                     comp = analyze_component(comp, self.config)
+                    if comp.test_point:
+                        skipped_test_points += 1
+                        continue
                     self.rows.append(self._row_from_schematic(comp))
         except Exception as exc:  # noqa: BLE001
             del cursor
@@ -1215,7 +1233,7 @@ class ErpToSchDialog(wx.Dialog):
         del cursor
 
         # 按「Value + 封装」分组：完全相同的元件只显示一行
-        groups: Dict[Tuple[str, str, str, str], MatchRow] = {}
+        groups: Dict[Tuple[str, str, str, str, bool], MatchRow] = {}
         unique: List[MatchRow] = []
         for row in self.rows:
             key = self._group_key(row.comp)
@@ -1238,7 +1256,8 @@ class ErpToSchDialog(wx.Dialog):
         pending = sum(1 for r in self.rows if r.status == "未匹配")
         if verbose:
             self._log(f"扫描 {os.path.basename(root)}：共 {sum(r.member_count for r in self.rows)} 个元件、"
-                      f"{len(self.rows)} 组（跳过电源符号 {skipped} 个），"
+                      f"{len(self.rows)} 组（跳过电源符号 {skipped_power} 个、"
+                      f"测试点 {skipped_test_points} 个），"
                       f"已有 PartNumber {ready} 组，待匹配 {pending} 组。")
             flagged = "，".join(f"{k} {v} 组" for k, v in counts.items() if v)
             if flagged:
@@ -1287,6 +1306,11 @@ class ErpToSchDialog(wx.Dialog):
                 counts["料号有误"] += 1
                 continue
             spec = (material.spec or "").strip()
+            if not row.description and spec:
+                row.status = "描述不符"
+                row.note = f"原理图缺少描述，ERP 里的描述是：{spec}"
+                counts["描述不符"] += 1
+                continue
             if row.description and self._desc_key(row.description) != self._desc_key(spec):
                 row.status = "描述不符"
                 row.note = f"ERP 里的描述是：{spec}"
@@ -1307,7 +1331,10 @@ class ErpToSchDialog(wx.Dialog):
                 row.note = "该料号不适配此元件（规格不符），可右键「匹配此行」重新匹配"
                 counts["料号不匹配"] += 1
                 continue
-            best = auto_select(candidates, self.config, row.comp.kind)
+            best = auto_select(
+                candidates, self.config, row.comp.kind,
+                allow_nonpreferred=row.comp.kind == "C" and row.comp.electrolytic,
+            )
             if best is not None and best.pn != pn:
                 row.status = "非最优"
                 row.note = (f"更优的料：{best.pn} {best.description}"
@@ -1332,7 +1359,7 @@ class ErpToSchDialog(wx.Dialog):
             wx.MessageBox("还没有元件，请先点「扫描」。", APP_TITLE,
                           wx.OK | wx.ICON_INFORMATION, self)
             return
-        kinds.sort(key=lambda k: (k == "", k))
+        kinds.sort(key=match_kind_sort_key)
         items = [(k, self._kind_label(k), self.match_kinds.get(k, True)) for k in kinds]
 
         def toggle(key: str, checked: bool) -> None:
@@ -1406,8 +1433,8 @@ class ErpToSchDialog(wx.Dialog):
         self._refresh_list()
         self._log(f"{row.references}: 重新匹配 → {row.status} {row.pn} {row.description}")
 
-    def _group_key(self, comp: Component) -> Tuple[str, str, str, str]:
-        """分组依据：类别 + 数值/型号 + 容差 + 封装。"""
+    def _group_key(self, comp: Component) -> Tuple[str, str, str, str, bool]:
+        """分组依据：类别 + 数值/型号 + 容差 + 封装 + 是否不上件。"""
         if comp.kind in ("R", "C", "L", "X", "XO") and comp.value_num is not None:
             value = f"{comp.kind}{comp.value_num:.6g}"
             if comp.kind == "L" and comp.current:
@@ -1415,7 +1442,8 @@ class ErpToSchDialog(wx.Dialog):
         else:
             value = (comp.model or comp.value or "").strip().upper()
         tolerance = f"{comp.tolerance:g}" if comp.tolerance else ""
-        return (comp.kind, value, tolerance, (comp.footprint or "").strip().upper())
+        return (comp.kind, value, tolerance, (comp.footprint or "").strip().upper(),
+                bool(comp.do_not_place))
 
     def _refresh_group_status(self, row: MatchRow) -> None:
         """整组都已写入目标值时才显示"已是最新"。"""
@@ -1446,7 +1474,7 @@ class ErpToSchDialog(wx.Dialog):
 
         if comp.do_not_place:
             row.status = "不上件跳过"
-            row.note = "Value 为 NC/DNP，不上件"
+            row.note = "KiCad 标记为 DNP，不上件" if comp.dnp else "Value 为 NC/DNP，不上件"
             return row
 
         if not comp.kind:
@@ -1463,6 +1491,11 @@ class ErpToSchDialog(wx.Dialog):
                 row.status = "未自动匹配"
                 row.note = ("该类型不参与自动匹配（如连接器/开关），可手动搜索物料或右键生成新料"
                             if not row.candidates else "有多个同型号物料，请「选择候选…」")
+            return row
+
+        if comp.kind == "C" and comp.electrolytic and not comp.size:
+            row.status = "缺少封装"
+            row.note = "无法从 Footprint 识别电解电容封装尺寸"
             return row
 
         if comp.kind in ("R", "C") and comp.mount == "SMT" and not comp.size:
@@ -1486,7 +1519,10 @@ class ErpToSchDialog(wx.Dialog):
 
         row.candidates = build_candidates(comp, self.materials, self.config,
                                           self.parsed_materials, index=self.matindex)
-        chosen = auto_select(row.candidates, self.config, comp.kind)
+        chosen = auto_select(
+            row.candidates, self.config, comp.kind,
+            allow_nonpreferred=comp.kind == "C" and comp.electrolytic,
+        )
         if chosen is not None:
             row.selected = chosen
             row.pn = chosen.pn

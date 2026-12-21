@@ -14,7 +14,7 @@ from typing import Any, Dict
 
 PLUGIN_IDENTIFIER = "com.github.YonimoC.kicad-erp-to-sch"
 #: 插件版本（发版时与 metadata.json 同步修改）
-PLUGIN_VERSION = "1.0.11"
+PLUGIN_VERSION = "1.1.0"
 
 #: 仓库内默认数据文件位置（打包后可在设置里改成 ERP 导出目录）
 DEFAULT_ERP_FILE = r"D:\_LWH\KiCad Lib\Addons\ERP-To-SCH\原材料基础数据 copy.xls"
@@ -24,9 +24,7 @@ DEFAULTS: Dict[str, Any] = {
 
     # 品牌优选顺序（越小越优先）。国巨 = YAGEO，写成两种别名都认。
     "preferred_brands": ["FH", "厚声", "YAGEO", "国巨"],
-    # 兜底品牌：只有在优选品牌都没有、且库存 > 0 时才使用。
-    # 注意：SUP/SAMSUNG 等属于要逐步淘汰的品牌，只有 SUP 允许"有库存时先用掉"，
-    # SAMSUNG 一律不自动选用（不在这里配置）。
+    # 兜底品牌：优选品牌都没有时，仅使用有库存的 SUP。
     "fallback_brands": ["SUP"],
     # 品牌别名归一化（规格文本里出现的中英文写法）
     "brand_aliases": {
@@ -39,6 +37,7 @@ DEFAULTS: Dict[str, Any] = {
         "SUP": "SUP",
         "SAMSUNG": "SAMSUNG",
         "三星": "SAMSUNG",
+        "Samsung Electro-Mechanics": "SAMSUNG",
         "RALEC": "RALEC",
         "WALSIN": "WALSIN",
         "华新科": "WALSIN",
@@ -79,6 +78,7 @@ DEFAULTS: Dict[str, Any] = {
     },
     "new_resistor_tolerance": "±5%",
     "new_capacitor_tolerance": "±10%",
+    "new_electrolytic_tolerance": "±20%",
     "new_capacitor_dielectric": "X7R",
     # 仅电阻/电容新料才补品牌（其它类别不写品牌）
     "new_brand": "FH",
@@ -89,6 +89,21 @@ DEFAULTS: Dict[str, Any] = {
 LEGACY_VALUES = {
     "new_partnumber": {"（新料）": "新料", "(新料)": "新料"},
 }
+
+#: 上一版中间方案（把 SUP/SAMSUNG 写进优选）→ 最终策略。
+#: 只有两个字段仍同时是中间方案的默认值时才迁移，不覆盖自定义顺序。
+LEGACY_LIST_SETS = [
+    (
+        {
+            "preferred_brands": ["FH", "厚声", "YAGEO", "SUP", "SAMSUNG"],
+            "fallback_brands": [],
+        },
+        {
+            "preferred_brands": ["FH", "厚声", "YAGEO", "国巨"],
+            "fallback_brands": ["SUP"],
+        },
+    ),
+]
 
 
 def settings_dir() -> Path:
@@ -137,6 +152,9 @@ class Config:
                         value = merged.get(key)
                         if isinstance(value, str) and value in mapping:
                             merged[key] = mapping[value]
+                    for old, new in LEGACY_LIST_SETS:
+                        if all(merged.get(key) == value for key, value in old.items()):
+                            merged.update(copy.deepcopy(new))
                     self.data = merged
         except Exception:
             self.data = copy.deepcopy(DEFAULTS)

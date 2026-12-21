@@ -161,6 +161,8 @@ class Symbol:
     node: SNode
     uuid: str = ""
     lib_id: str = ""
+    #: KiCad 元件实例的 DNP 标记（独立的 `(dnp yes)` 字段，与 Value 无关）
+    dnp: bool = False
     fields: Dict[str, str] = field(default_factory=dict)
     #: 属性名（原始大小写） -> (property 节点, 值字符串节点)
     props: Dict[str, Tuple[SNode, SNode]] = field(default_factory=dict)
@@ -240,6 +242,13 @@ def read_symbols(text: str, root: Optional[SNode] = None) -> List[Symbol]:
             elif sub.head == "uuid":
                 if len(sub.children) > 1 and sub.children[1].kind == "str":
                     sym.uuid = unquote(sub.children[1].atom or "")
+            elif sub.head == "dnp":
+                # KiCad 在元件实例上写入 (dnp yes|no)。只读取 symbol 的直接子节点，
+                # 这样不会把属性文本或库定义里的内容误当成 DNP。
+                if len(sub.children) > 1 and sub.children[1].kind == "atom":
+                    sym.dnp = (sub.children[1].atom or "").strip().lower() in {
+                        "yes", "true", "1",
+                    }
             elif sub.head == "property":
                 if len(sub.children) < 3:
                     continue
